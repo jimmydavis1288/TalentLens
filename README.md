@@ -325,7 +325,15 @@ A job may contain:
 
 Job recommendations are not simply displayed in the order returned by the job provider.
 
-The original keyword-based score remains available as a baseline. When `GEMINI_API_KEY` is configured, the backend obtains Gemini text embeddings for a bounded resume profile and up to 20 location-eligible baseline-ranked job descriptions, then combines cosine similarity with the baseline. If embedding calls are unavailable or no key is configured, it uses deterministic overlap across resume context and job text. Match results include matched/missing skills and score components. This first version embeds only the baseline shortlist, so it may not retrieve semantically relevant jobs outside those 20 candidates.
+Career-role classification compares explicit titles, summary evidence, work-history responsibilities, and role skills. Its structured score weights those signals 35%, 20%, 20%, and 25%; when available, Gemini contextual scoring contributes 20% of the final role estimate and structured evidence contributes 80%. Current/primary titles receive more weight than older roles. DevOps, Cloud, SRE, Platform, Cloud Infrastructure, Build and Release, Backend, Full Stack, Frontend, Data Analyst, and Software Engineer profiles are supported.
+
+Job fit combines required/preferred skill coverage (40%), role-title evidence (15%), responsibilities (20%), experience alignment (10%), and semantic similarity (15%) when available. Available evidence weights are normalized for incomplete job descriptions. Geographic eligibility and publication recency affect final ranking only, not candidate relevance. The final ranking weights fit 90%, location 6%, and recency 4%. If Gemini embeddings are missing or fail, deterministic resume/job context scoring is used. Results include matched skills, missing or unverified requirements, resume evidence, score components, and an explanation. Scores are heuristic relevance estimates, not calibrated hiring probabilities.
+
+The `JOB_MATCH_WEIGHTS` environment variable can override the default match weights with JSON, for example:
+
+    JOB_MATCH_WEIGHTS={"skills":0.40,"role":0.15,"responsibilities":0.20,"experience":0.10,"semantic":0.15,"location":0.06,"recency":0.04}
+
+Jobicy listings are normalized and deduplicated before scoring. Embeddings are computed for a location-eligible shortlist of up to 20 jobs, so semantically relevant listings outside that shortlist may not be retrieved.
 
 `backend/test/fixtures/matching-evaluation.json` is a small manually reviewed synthetic benchmark. Its tests compare baseline and deterministic-fallback top-one relevance on three examples; this is a regression check, not evidence of broad real-world accuracy or live Gemini embedding quality.
 
@@ -924,7 +932,7 @@ Add an SPA rewrite in the Render dashboard: source `/*`, destination `/index.htm
 
 Use staging-only recruiter accounts and candidate records. Do not connect the staging service to production candidate data. After setup, verify `https://<backend hostname>/api/health`, the frontend page and browser network requests, recruiter login, and one controlled analysis/retry workflow. Staging deployments must use the same reviewed source revision on both services; the current uncommitted working tree cannot be deployed through a Git-connected service until it is reviewed and pushed by an authorized user.
 
-MongoDB TTL indexes are declared on extracted resume source expiry (7 days), cached resume profiles (30 days), and validated job-profile suggestions (30 days). Job-profile cache keys include the job-profile schema/parser version and Gemini model. Startup explicitly creates indexes without dropping collections or existing indexes. Verify them read-only with `db.<collection>.getIndexes()` in the staging database. TTL cleanup is asynchronous, so expiry timestamps are not exact deletion deadlines. Recruitment analysis records themselves have no automatic TTL and remain stored until an administrator deletes them through an approved data-retention process; this application does not currently provide recruiter self-service deletion/export.
+MongoDB TTL indexes are declared on extracted resume source expiry (7 days), cached resume profiles (30 days), and validated job-profile suggestions (30 days). Job-profile cache keys include the job-profile schema/parser version and Gemini model. Startup explicitly creates indexes without dropping collections or existing indexes. Verify them read-only with `db.<collection>.getIndexes()` in the staging database. TTL cleanup is asynchronous, so expiry timestamps are not exact deletion deadlines. Recruitment analysis records themselves have no automatic TTL; the recruiter can export a CSV ranking, while administrator-managed deletion remains outside the application.
 
 For a local production-style check, run:
 
@@ -1559,7 +1567,11 @@ The current fit score is the weighted percentage of confirmed requirements with 
 
 Essential requirements default to weight 3 and preferred requirements to 1. Recruiters can adjust each weight from 0 to 5. The denominator is normalized by the sum of weights, so scores remain between 0 and 100. A missing mention is reported as not evidenced, not proof that a candidate lacks the qualification. Contradicted mandatory requirements and low evidence coverage send candidates to manual review. Default shortlist thresholds are 70% fit and 50% evidence coverage; recruiters can change and save them. Shortlist labels organize review and do not make hiring decisions.
 
-This is an explainable requirement-coverage estimate, not a hiring probability or a validated prediction of job performance. Candidate matching does not yet calculate semantic similarity to responsibilities or infer equivalence between differently worded experience. Gemini structures job descriptions and candidate profiles, but the final recruiter fit score uses deterministic, source-grounded evidence. A deterministic fallback is explicitly labelled when Gemini is unavailable.
+This is an explainable requirement-coverage estimate, not a hiring probability or a validated prediction of job performance. A narrow rule-based semantic bridge gives partial credit for Node.js when both Express.js and REST API evidence appear; it is labeled partial and is not reported as an exact Node.js match. There is no broad semantic embedding of responsibilities. Gemini structures job descriptions and candidate profiles, but the final recruiter fit score uses deterministic, source-grounded evidence. If Gemini is unavailable, job requirements and resume skills fall back to explicitly mentioned terms and the result is labeled as deterministic.
+
+Recruiter screening accepts up to 10 PDF or DOCX resumes per batch, at 10MB per file. The limit is enforced in the browser, multipart upload route, and batch registration service. Candidate files are parsed in memory and are not exposed as public URLs. Resumable source text is recruiter-owned, expires after seven days, and is removed after successful analysis. The recruiter page supports file removal, retry, ranking filters, comparison of up to three candidates, and an authenticated, formula-safe CSV export of completed rankings.
+
+The ten fictional, parser-ready demo resumes and their usage guide are in `sample-resumes/`. Upload them individually through `/recruiter` to demonstrate a range of evidence-based backend fit scores.
 
 Candidate portfolios are generated from extracted resume details, editable in a dedicated route, saved as a private browser-local draft, and printable or savable as PDF. Public portfolio hosting is not implemented. Email remains private unless the candidate explicitly enables it in the draft.
 

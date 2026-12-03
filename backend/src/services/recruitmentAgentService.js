@@ -1,8 +1,8 @@
 import crypto from 'node:crypto'
-import { classifyGeminiError, containsProtectedQualification, extractResumeText, extractStructuredJobProfile, isSupportedResume, normalizeResume, parseResume, redactContactInformation } from './resumePipelineService.js'
+import { classifyGeminiError, containsProtectedQualification, deterministicResumeProfile, extractResumeText, extractStructuredJobProfile, isSupportedResume, normalizeResume, parseResume, redactContactInformation } from './resumePipelineService.js'
 
 export const AGENT_STATES = Object.freeze(['validate', 'extract', 'profile', 'match', 'persist', 'done'])
-const skillsCatalog = ['javascript', 'typescript', 'react', 'node.js', 'express', 'mongodb', 'sql', 'python', 'java', 'c++', 'c#', 'aws', 'azure', 'docker', 'kubernetes', 'git', 'html', 'css', 'rest api', 'machine learning', 'data analysis', 'project management', 'communication']
+const skillsCatalog = ['javascript', 'typescript', 'react', 'node.js', 'express', 'mongodb', 'sql', 'python', 'java', 'c++', 'c#', 'aws', 'azure', 'docker', 'kubernetes', 'git', 'html', 'css', 'rest api', 'machine learning', 'data analysis', 'project management', 'communication', 'authentication', 'data validation', 'testing', 'deployment', 'payment processing', 'transaction processing', 'secure api development', 'postgresql', 'mysql']
 export const RESUME_PROFILE_VERSION = `resume-profile-v1:${process.env.GEMINI_MODEL || 'gemini-3.6-flash'}`
 export const JOB_PROFILE_VERSION = `job-profile-v1:${process.env.GEMINI_MODEL || 'gemini-3.6-flash'}`
 const withTimeout = (promise, ms, label) => new Promise((resolve, reject) => {
@@ -18,8 +18,8 @@ export function requirementsFromJob(jobDescription) {
 }
 
 const skillAliases = new Map([
-  ['react.js', 'react'], ['reactjs', 'react'], ['nodejs', 'node.js'], ['node js', 'node.js'],
-  ['js', 'javascript'], ['ts', 'typescript'], ['mongo db', 'mongodb'], ['postgres', 'postgresql'],
+  ['react.js', 'react'], ['reactjs', 'react'], ['express.js', 'express'], ['expressjs', 'express'], ['nodejs', 'node.js'], ['node js', 'node.js'],
+  ['js', 'javascript'], ['ts', 'typescript'], ['mongo db', 'mongodb'], ['postgres', 'postgresql'], ['rest apis', 'rest api'], ['restful api', 'rest api'], ['tests', 'testing'],
   ['amazon web services', 'aws'], ['microsoft azure', 'azure'], ['k8s', 'kubernetes'],
 ])
 
@@ -53,7 +53,31 @@ export function skillMentionedInText(text, skill) { return skillMentionIndex(tex
 
 export async function suggestJobRequirements(jobDescription) {
   if (typeof jobDescription !== 'string' || jobDescription.trim().length < 30 || jobDescription.length > 20000) throw Object.assign(new Error('Enter a job description between 30 and 20,000 characters.'), { status: 400 })
-  const jobProfile = await extractStructuredJobProfile(jobDescription)
+  let jobProfile
+  let method = 'structured'
+  let message = 'Review and confirm the extracted requirements before screening.'
+  try { jobProfile = await extractStructuredJobProfile(jobDescription) }
+  catch (error) {
+    if (error?.status === 400 && !String(error?.code || '').startsWith('GEMINI_')) throw error
+    method = 'deterministic-fallback'
+    message = 'The AI job parser is unavailable. These requirements were detected from explicit terms in the description; review them carefully before screening.'
+    const source = jobDescription.replace(/\s+/g, ' ')
+    const sliceFor = (index) => {
+      const start = Math.max(0, source.lastIndexOf('.', index) + 1)
+      const foundEnd = source.indexOf('.', index)
+      const end = foundEnd < 0 ? Math.min(source.length, index + 140) : foundEnd + 1
+      return source.slice(start, end).trim()
+    }
+    const requirements = requirementsFromJob(source).map((name) => {
+      const index = skillMentionIndex(source, name)
+      const sourceText = sliceFor(Math.max(0, index)) || name
+      const before = source.slice(Math.max(0, index - 120), index)
+      const after = source.slice(index, Math.min(source.length, index + 120))
+      const preferred = /\b(preferred|beneficial|nice to have|optional|exposure to)\b/i.test(`${before} ${after}`)
+      return { name, category: 'skill', importance: preferred ? 'preferred' : 'essential', sourceText, hardConstraint: !preferred, confirmed: false }
+    })
+    jobProfile = { roleTitle: '', purpose: '', responsibilities: [], domainContext: [], requirements }
+  }
   jobProfile.requirements = jobProfile.requirements.map((item) => ({ ...item, name: item.category === 'skill' ? normalizeSkillName(item.name) : item.name }))
   const seen = new Set()
   jobProfile.requirements = jobProfile.requirements.filter((requirement) => {
@@ -62,7 +86,7 @@ export async function suggestJobRequirements(jobDescription) {
     seen.add(key)
     return true
   }).slice(0, 60)
-  return { requirements: jobProfile.requirements.slice(0, 30).map((item) => item.name), jobProfile, method: 'structured', message: jobProfile.message }
+  return { requirements: jobProfile.requirements.slice(0, 30).map((item) => item.name), jobProfile, method, message: jobProfile.message || message }
 }
 
 export function validateJobRequirements(value, jobDescription) {
@@ -166,28 +190,32 @@ export function scoreCandidate(profile, text, requirements, weights = {}, requir
   }
   const results = requirements.map((name) => {
     const definition = requirementDefinitions.find((item) => item.name.toLowerCase() === name.toLowerCase()) || { name, category: 'skill', importance: 'essential' }
-    const skillIndex = definition.category === 'skill' ? skillMentionIndex(text, name) : -1
-    const index = definition.category === 'skill' && skillIndex >= 0 ? skillIndex : findEvidence(name)
+    const alternatives = String(name).split(/\s+or\s+/i).map((item) => normalizeSkillName(item.trim()))
+    const skillIndex = definition.category === 'skill' ? alternatives.map((item) => skillMentionIndex(text, item)).filter((index) => index >= 0).sort((left, right) => left - right)[0] ?? -1 : -1
+    const directIndex = definition.category === 'skill' && skillIndex >= 0 ? skillIndex : findEvidence(name)
+    const semanticNodeEvidence = definition.category === 'skill' && normalizeSkillName(name) === 'node.js' && skillMentionedInText(text, 'express.js') && skillMentionedInText(text, 'rest api')
+    const index = directIndex >= 0 ? directIndex : semanticNodeEvidence ? skillMentionIndex(text, 'express.js') : -1
     const escapedName = String(name).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
     const negativePattern = new RegExp(`(?:\\bno\\b|\\bnot\\b|\\bnever\\b|\\bwithout\\b|\\black(?:s|ed|ing)?\\b)(?:\\s+\\w+){0,6}\\s+${escapedName}`, 'i')
     const contradicted = negativePattern.test(text)
-    const parsedSkill = definition.category !== 'skill' || profile.skills.some((candidateSkill) => normalizeSkillName(candidateSkill) === normalizeSkillName(name))
-    const status = contradicted ? 'contradicted' : index < 0 ? 'not_evidenced' : parsedSkill ? 'supported' : 'partial'
-    const excerpt = index < 0 ? '' : text.slice(Math.max(0, index - 80), Math.min(text.length, index + String(name).length + 100)).replace(/\s+/g, ' ').trim()
+    const parsedSkill = definition.category !== 'skill' || profile.skills.some((candidateSkill) => alternatives.includes(normalizeSkillName(candidateSkill)))
+    const status = contradicted ? 'contradicted' : index < 0 ? 'not_evidenced' : semanticNodeEvidence && directIndex < 0 ? 'partial' : parsedSkill ? 'supported' : 'partial'
+    const excerpt = index < 0 ? '' : text.slice(Math.max(0, index - 80), Math.min(text.length, index + (status === 'partial' ? 240 : String(name).length + 100))).replace(/\s+/g, ' ').trim()
     const weight = validatedWeights.skills[name] || 0
-    return { name, category: definition.category, importance: definition.importance, hardConstraint: Boolean(definition.hardConstraint), status, excerpt, weight, contribution: status === 'supported' ? weight : 0 }
+    return { name, category: definition.category, importance: definition.importance, hardConstraint: Boolean(definition.hardConstraint), status, excerpt, weight, contribution: status === 'supported' ? weight : status === 'partial' ? weight * 0.5 : 0 }
   })
-  const matchedSkills = results.filter((item) => item.status === 'supported').map((item) => item.name)
-  const missingRequiredSkills = requirements.filter((skill) => !matchedSkills.includes(skill))
+  const matchedSkills = results.filter((item) => item.category === 'skill' && item.status === 'supported').map((item) => item.name)
+  const missingRequiredSkills = results.filter((item) => item.category === 'skill' && item.importance !== 'preferred' && item.status !== 'supported').map((item) => item.name)
   const totalPriority = Object.values(validatedWeights.skills).reduce((total, weight) => total + weight, 0)
-  const earnedPriority = matchedSkills.reduce((total, skill) => total + (validatedWeights.skills[skill] || 0), 0)
+  const earnedPriority = results.reduce((total, item) => total + item.contribution, 0)
   const skillScore = requirements.length && totalPriority ? Math.round(earnedPriority / totalPriority * 100) : null
-  const evidence = results.filter((item) => item.status === 'supported' && item.excerpt).map(({ name: skill, excerpt }) => ({ skill, excerpt }))
+  const evidence = results.filter((item) => item.category === 'skill' && item.status === 'supported' && item.excerpt).map(({ name: skill, excerpt }) => ({ skill, excerpt }))
   const dimensionScores = Object.fromEntries(['skill', 'experience', 'project', 'education', 'eligibility', 'other'].map((category) => {
     const rows = results.filter((item) => item.category === category)
     const available = rows.reduce((sum, item) => sum + item.weight, 0)
     const earned = rows.filter((item) => item.status === 'supported').reduce((sum, item) => sum + item.weight, 0)
-    return [category, available ? Math.round(earned / available * 100) : null]
+    const partialEarned = rows.filter((item) => item.status === 'partial').reduce((sum, item) => sum + item.contribution, 0)
+    return [category, available ? Math.round((earned + partialEarned) / available * 100) : null]
   }))
   const evidenceCoverage = results.length ? Math.round(results.filter((item) => item.status !== 'not_evidenced').length / results.length * 100) : 0
   const evidenceConfidence = evidenceCoverage >= 75 ? 'high' : evidenceCoverage >= 40 ? 'moderate' : 'limited'
@@ -196,9 +224,11 @@ export function scoreCandidate(profile, text, requirements, weights = {}, requir
   const preferredRows = results.filter((item) => item.importance === 'preferred')
   const weightedScore = (rows) => {
     const available = rows.reduce((sum, item) => sum + item.weight, 0)
-    return available ? Math.round(rows.filter((item) => item.status === 'supported').reduce((sum, item) => sum + item.weight, 0) / available * 100) : null
+    return available ? Math.round(rows.reduce((sum, item) => sum + item.contribution, 0) / available * 100) : null
   }
-  const jobSpecificExplanation = `${matchedSkills.length} of ${requirements.length} confirmed requirements have direct resume evidence. ${reviewFlags.length ? `${reviewFlags.length} mandatory item(s) need recruiter review.` : 'No explicit mandatory contradiction was found.'} Evidence coverage is ${evidenceCoverage}%; this is a fit estimate, not a hiring probability.`
+  const partialCount = results.filter((item) => item.status === 'partial').length
+  const directCount = results.filter((item) => item.status === 'supported').length
+  const jobSpecificExplanation = `${directCount} of ${requirements.length} confirmed requirements have direct resume evidence${partialCount ? `; ${partialCount} additional item(s) have partial or semantic evidence` : ''}. ${reviewFlags.length ? `${reviewFlags.length} mandatory item(s) need recruiter review.` : 'No explicit mandatory contradiction was found.'} Evidence coverage is ${evidenceCoverage}%; this is a fit estimate, not a hiring probability.`
   return { score: skillScore, matchedSkills, missingRequiredSkills, evidence, requirementResults: results, evidenceCoverage, evidenceConfidence, reviewFlags, jobSpecificExplanation, scoreBreakdown: { skills: skillScore, essential: weightedScore(essentialRows), preferred: weightedScore(preferredRows), dimensions: dimensionScores, priorityEarned: earnedPriority, priorityAvailable: totalPriority, matched: matchedSkills.length, required: requirements.length } }
 }
 
@@ -215,8 +245,10 @@ export function rescoreCandidate(candidate, requirements, weights) {
   const configured = validateWeights(weights, requirements)
   const total = Object.values(configured.skills).reduce((sum, weight) => sum + weight, 0)
   const supported = new Set((candidate.requirementResults || []).filter((item) => item.status === 'supported').map((item) => item.name))
-  const earned = requirements.reduce((sum, skill) => sum + (supported.has(skill) || (!candidate.requirementResults && (candidate.matchedSkills || []).includes(skill)) ? (configured.skills[skill] || 0) : 0), 0)
-  const requirementResults = (candidate.requirementResults || []).map((item) => ({ ...item, weight: configured.skills[item.name] || 0, contribution: item.status === 'supported' ? configured.skills[item.name] || 0 : 0 }))
+  const requirementResults = (candidate.requirementResults || []).map((item) => ({ ...item, weight: configured.skills[item.name] || 0, contribution: item.status === 'supported' ? configured.skills[item.name] || 0 : item.status === 'partial' ? (configured.skills[item.name] || 0) * 0.5 : 0 }))
+  const earned = requirementResults.length
+    ? requirementResults.reduce((sum, item) => sum + item.contribution, 0)
+    : requirements.reduce((sum, skill) => sum + (supported.has(skill) || (candidate.matchedSkills || []).includes(skill) ? (configured.skills[skill] || 0) : 0), 0)
   return { score: total ? Math.round(earned / total * 100) : null, requirementResults, scoreBreakdown: { skills: total ? Math.round(earned / total * 100) : null, priorityEarned: earned, priorityAvailable: total, matched: supported.size || (candidate.matchedSkills || []).length, required: requirements.length } }
 }
 
@@ -257,8 +289,8 @@ export function matchUploadedCandidates(uploads, storedCandidates) {
 }
 
 export async function registerCandidates(files, requestKey) {
-  if (!Array.isArray(files) || files.length < 1 || files.length > 50 || files.some((file) => !isSupportedResume(file))) {
-    throw Object.assign(new Error('Upload 1 to 50 valid text-based PDF or DOCX resumes (up to 10MB each).'), { status: 400 })
+  if (!Array.isArray(files) || files.length < 1 || files.length > 10 || files.some((file) => !isSupportedResume(file))) {
+    throw Object.assign(new Error('Upload 1 to 10 valid text-based PDF or DOCX resumes (up to 10MB each).'), { status: 400 })
   }
   return files.map((file, index) => {
     const legacyCandidateId = candidateIdFor(file, index, requestKey)
@@ -280,14 +312,21 @@ export async function runCandidateAgent(candidate, requirements, weights, savePr
   advance('extract', 'profile')
   const fingerprint = profileFingerprint(text)
   let profile = await tools.execute('getCachedResumeProfile', { fingerprint })
+  let analysisMethod = 'gemini'
   if (!profile) {
-    profile = await withTimeout(tools.execute('parseResumeProfile', { text }), 65000, 'Resume profile parsing')
-  }
-  else profile = await tools.execute('validateResumeProfile', { profile })
+    try { profile = await withTimeout(tools.execute('parseResumeProfile', { text }), 65000, 'Resume profile parsing') }
+    catch (error) {
+      if (error?.status === 400 && !String(error?.code || '').startsWith('GEMINI_')) throw error
+      analysisMethod = 'deterministic-fallback'
+      const firstLine = text.split(/\n+/).map((line) => line.trim()).find((line) => line && line.length <= 70 && /^[\p{L}][\p{L} .'-]{1,69}$/u.test(line) && !/resume|curriculum vitae/i.test(line)) || ''
+      const groundedSkills = deterministicResumeProfile(text).skills
+      profile = validateProfile({ name: firstLine, skills: groundedSkills, education: [], experience: [], projects: [], certifications: [] })
+    }
+  } else profile = await tools.execute('validateResumeProfile', { profile })
   profile = sourceGroundedProfile(profile, text)
   advance('profile', 'match')
   const result = await tools.execute('matchCandidate', { profile, text, requirements, weights })
-  result.analysisMethod = 'gemini'
+  result.analysisMethod = analysisMethod
   advance('match', 'persist')
   await tools.execute('saveCandidateResult', { fingerprint, profile, result })
   advance('persist', 'done')

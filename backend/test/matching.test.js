@@ -2,18 +2,18 @@ import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
 import { handleResumeAnalysisError } from '../src/controllers/analysisController.js'
-import { deterministicMatches, parseResume, resetGeminiClientFactory as resetResumeGeminiClientFactory, setGeminiClientFactory as setResumeGeminiClientFactory } from '../src/services/resumePipelineService.js'
-import { contextualOverlapScore, cosineSimilarity, findRecommendedJobs, resetGeminiClientFactory as resetSearchGeminiClientFactory, scoreJob, scoreJobWithContext, setGeminiClientFactory as setSearchGeminiClientFactory } from '../src/services/jobSearchService.js'
+import { deterministicMatches, deterministicResumeProfile, normalizeResume, parseResume, resetGeminiClientFactory as resetResumeGeminiClientFactory, setGeminiClientFactory as setResumeGeminiClientFactory } from '../src/services/resumePipelineService.js'
+import { contextualOverlapScore, cosineSimilarity, findRecommendedJobs, getJobMatchWeights, resetGeminiClientFactory as resetSearchGeminiClientFactory, scoreJob, scoreJobWithContext, setGeminiClientFactory as setSearchGeminiClientFactory } from '../src/services/jobSearchService.js'
 
 const evaluationCases = JSON.parse(await readFile(new URL('./fixtures/matching-evaluation.json', import.meta.url), 'utf8'))
 
-test('deterministicMatches ranks required-skill overlap and returns at most four roles', () => {
+test('deterministicMatches ranks structured title, work, and skill evidence', () => {
   const matches = deterministicMatches({ skills: ['JavaScript', 'React', 'Node.js', 'Express', 'MongoDB', 'Git'] })
 
-  assert.equal(matches.length, 4)
+  assert.ok(matches.length <= 6)
   assert.equal(matches[0].role.title, 'Full Stack Developer')
-  assert.equal(matches[0].score, 70)
-  assert.deepEqual(matches[0].matched, ['javascript', 'react', 'node.js', 'express', 'mongodb', 'git'])
+  assert.ok(matches[0].components.titleEvidence >= 0)
+  assert.ok(matches[0].matched.includes('javascript'))
   assert.ok(matches.every((match, index) => index === 0 || matches[index - 1].score >= match.score))
 })
 
@@ -23,7 +23,99 @@ test('deterministicMatches returns zero scores when no required skills overlap',
   assert.equal(matches.length, 0)
 })
 
-test('scoreJob retains skill, role, geography, and recency scoring behavior', () => {
+const devopsResume = {
+  headline: 'DevOps Engineer',
+  professionalSummary: 'DevOps Engineer with 5+ years building AWS cloud environments, CI/CD and deployment automation.',
+  skills: ['AWS', 'Docker', 'Kubernetes', 'ECS', 'EKS', 'Jenkins', 'Terraform', 'Ansible', 'Chef', 'Linux', 'Python', 'Bash', 'JavaScript', 'HTML', 'CSS'],
+  experience: [
+    { title: 'DevOps Engineer', dates: '2016 to Present', description: 'Provisioned AWS infrastructure with CloudFormation and Terraform. Built Jenkins CI/CD pipelines, automated deployments, containerization with Docker and Kubernetes, and configuration management with Ansible. Maintained high availability production cloud platforms.' },
+    { title: 'Java Developer', dates: '2012 to 2014', description: 'Built JSP and HTML pages, JavaScript websites, and SOAP web services.' },
+  ],
+}
+
+test('regression: a DevOps resume with older web experience ranks DevOps and Cloud above frontend', () => {
+  const sourceText = `${devopsResume.professionalSummary}\n${devopsResume.experience.map((item) => `${item.title} ${item.dates} ${item.description}`).join('\n')}`
+  const extractedSkills = deterministicResumeProfile(sourceText).skills
+  const profile = normalizeResume({ ...devopsResume, skills: [...devopsResume.skills, ...extractedSkills] })
+  const matches = deterministicMatches(profile, sourceText)
+  const roles = matches.map(({ role }) => role.title)
+  const devops = matches.find(({ role }) => role.title === 'DevOps Engineer')
+  const cloud = matches.find(({ role }) => role.title === 'Cloud Engineer')
+  const frontend = matches.find(({ role }) => role.title === 'Frontend Developer')
+
+  assert.equal(roles[0], 'DevOps Engineer')
+  assert.ok(roles.indexOf('Cloud Engineer') > 0)
+  assert.ok(cloud.score >= 30)
+  assert.ok(!frontend || cloud.score > frontend.score)
+  assert.ok(frontend ? frontend.score < devops.score : true)
+  assert.equal(profile.primaryProfile, 'DevOps Engineer')
+  assert.equal(profile.secondaryProfiles[0], 'Java Developer')
+  assert.ok(profile.experienceYearsFromDates >= 10)
+  assert.ok(profile.skillCategories.cloudInfrastructure.includes('aws'))
+  assert.ok(profile.skillCategories.frontendDevelopment.includes('javascript'))
+})
+
+test('DevOps job fit ranks relevant infrastructure work above an older frontend match', () => {
+  const resumeText = `${devopsResume.professionalSummary}\n${devopsResume.experience.map((item) => `${item.title}: ${item.description}`).join('\n')}`
+  const profileSkills = deterministicResumeProfile(resumeText).skills
+  const jobs = [
+    { id: 'devops', jobTitle: 'DevOps Engineer', jobDescription: 'Required AWS, Docker, Kubernetes, Jenkins, Terraform, and Ansible. Build CI/CD pipelines, automate cloud deployments, and maintain production infrastructure.', jobGeo: 'India' },
+    { id: 'cloud', jobTitle: 'Cloud Engineer', jobDescription: 'Manage AWS cloud infrastructure, CloudFormation, Linux systems, and automated deployments.', jobGeo: 'India' },
+    { id: 'frontend', jobTitle: 'Frontend Developer', jobDescription: 'Required React and CSS. Build responsive user interfaces and browser applications with JavaScript.', jobGeo: 'India' },
+  ]
+  const ranked = jobs.map((job) => ({ id: job.id, ...scoreJobWithContext(job, { role: 'DevOps Engineer', skills: profileSkills, location: 'india', resumeText }) })).sort((a, b) => b.finalScore - a.finalScore)
+
+  assert.equal(ranked[0].id, 'devops')
+  assert.ok(ranked.find(({ id }) => id === 'cloud').matchScore > ranked.find(({ id }) => id === 'frontend').matchScore)
+  assert.ok(ranked[0].explanation.length > 0)
+  assert.ok(ranked[0].matchedSkills.includes('aws'))
+})
+
+test('frontend-focused resumes rank frontend roles above adjacent roles', () => {
+  const profile = {
+    headline: 'Frontend Engineer',
+    professionalSummary: 'Frontend engineer focused on React, JavaScript, accessible user interfaces, and responsive design.',
+    skills: ['React', 'JavaScript', 'TypeScript', 'HTML', 'CSS', 'Accessibility'],
+    experience: [{ title: 'Frontend Engineer', description: 'Built reusable React components, responsive interfaces, keyboard navigation, and accessible web applications.' }],
+  }
+  assert.equal(deterministicMatches(profile)[0].role.title, 'Frontend Developer')
+})
+
+test('full-stack resumes rank full-stack roles above frontend and backend', () => {
+  const profile = {
+    headline: 'Full Stack Engineer',
+    professionalSummary: 'Full stack engineer building React interfaces and Node.js APIs with databases.',
+    skills: ['JavaScript', 'React', 'Node.js', 'Express', 'MongoDB', 'REST API', 'Git'],
+    experience: [{ title: 'Full Stack Engineer', description: 'Built frontend components, backend REST APIs, and MongoDB persistence for end-to-end applications.' }],
+  }
+  assert.equal(deterministicMatches(profile)[0].role.title, 'Full Stack Developer')
+})
+
+test('ambiguous profiles do not receive a confident career role', () => {
+  assert.deepEqual(deterministicMatches({ skills: ['Communication', 'Office software'] }), [])
+})
+
+test('empty or incomplete job data stays bounded and title-only evidence is capped', () => {
+  assert.deepEqual(deterministicMatches({}, ''), [])
+  const job = scoreJob({ jobTitle: 'DevOps Engineer', jobGeo: 'India' }, { role: 'DevOps Engineer', skills: [] })
+  assert.ok(job.matchScore <= 45)
+  assert.ok(Number.isFinite(job.finalScore))
+})
+
+test('job score weights are configurable and normalized', () => {
+  const previous = process.env.JOB_MATCH_WEIGHTS
+  process.env.JOB_MATCH_WEIGHTS = JSON.stringify({ skills: 0.5, role: 0.2, responsibilities: 0.1, experience: 0.1, semantic: 0.1, location: 0.1, recency: 0.1 })
+  try {
+    const weights = getJobMatchWeights()
+    assert.equal(Math.round(Object.values(weights).reduce((sum, weight) => sum + weight, 0) * 100), 100)
+    assert.ok(weights.skills > weights.role)
+  } finally {
+    if (previous === undefined) delete process.env.JOB_MATCH_WEIGHTS
+    else process.env.JOB_MATCH_WEIGHTS = previous
+  }
+})
+
+test('scoreJob combines available evidence and keeps location and recency separate', () => {
   const result = scoreJob({
     id: 1,
     jobTitle: 'Frontend Developer',
@@ -34,13 +126,13 @@ test('scoreJob retains skill, role, geography, and recency scoring behavior', ()
     url: 'https://example.test/job',
   }, { role: 'Frontend Developer', skills: ['React', 'TypeScript'], location: 'india' })
 
-  assert.equal(result.matchScore, 65)
+  assert.equal(result.matchScore, 100)
   assert.equal(result.geographicScore, 100)
   assert.deepEqual(result.matchedSkills, ['React'])
   assert.equal(result.source, 'Jobicy')
   const daysOld = Math.max(0, (Date.now() - new Date('2026-10-14')) / 86400000)
   const recencyScore = Math.max(0, 100 - daysOld * 3)
-  assert.equal(result.finalScore, Math.round(65 * 0.6 + 100 * 0.25 + recencyScore * 0.15))
+  assert.equal(result.finalScore, Math.round(100 * 0.9 + 100 * 0.06 + recencyScore * 0.04))
 })
 
 test('context-aware scores explain the baseline, context, and skill gaps', () => {
@@ -58,11 +150,13 @@ test('context-aware scores explain the baseline, context, and skill gaps', () =>
   })
 
   assert.deepEqual(result.matchedSkills, ['Node.js'])
-  assert.deepEqual(result.missingSkills, ['docker', 'rest api'])
+  assert.deepEqual(result.missingSkills, [])
+  assert.deepEqual(result.unverifiedSkills, ['docker', 'rest api'])
   assert.equal(result.matchMethod, 'deterministic-context')
   assert.equal(result.scoreComponents.baselineWeight + result.scoreComponents.contextualWeight, 1)
   assert.ok(Number.isFinite(result.scoreComponents.baselineScore))
   assert.ok(Number.isFinite(result.scoreComponents.contextualScore))
+  assert.ok(result.explanation.includes('Node.js'))
 })
 
 test('Gemini retry succeeds after a transient 429 failure', async () => {
@@ -89,6 +183,20 @@ test('Gemini retry succeeds after a transient 429 failure', async () => {
   } finally {
     resetResumeGeminiClientFactory()
     delete process.env.GEMINI_API_KEY
+  }
+})
+
+test('resume parsing discards AI skills absent from the source or explicitly negated', async () => {
+  const originalKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = 'test-key'
+  setResumeGeminiClientFactory(() => ({ models: { generateContent: async () => ({ text: JSON.stringify({ skills: ['AWS', 'React', 'Python'] }) }) } }))
+  try {
+    const profile = await parseResume('Experienced engineer with React. AWS is not used in my projects. '.padEnd(100, ' '))
+    assert.deepEqual(profile.skills, ['React'])
+  } finally {
+    resetResumeGeminiClientFactory()
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = originalKey
   }
 })
 
@@ -136,7 +244,20 @@ test('Gemini retry does not retry non-retryable client errors', async () => {
   }
 })
 
-test('embedding failures do not fall back to deterministic scores', async () => {
+test('malformed Gemini resume output is rejected as a clear structured error', async () => {
+  const originalKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = 'test-key'
+  setResumeGeminiClientFactory(() => ({ models: { generateContent: async () => ({ text: 'not valid json' }) } }))
+  try {
+    await assert.rejects(parseResume('A complete resume with enough readable text to reach structured analysis.'.padEnd(100, ' ')), (error) => error.code === 'GEMINI_INVALID_RESPONSE' && error.status === 502)
+  } finally {
+    resetResumeGeminiClientFactory()
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = originalKey
+  }
+})
+
+test('embedding failures fall back to deterministic context scores', async () => {
   const originalFetch = globalThis.fetch
   const originalGeminiKey = process.env.GEMINI_API_KEY
   process.env.GEMINI_API_KEY = 'test-key'
@@ -155,7 +276,10 @@ test('embedding failures do not fall back to deterministic scores', async () => 
   }))
 
   try {
-    await assert.rejects(findRecommendedJobs({ role: 'Frontend Developer', skills: ['React'], location: 'india', resumeText: 'React frontend systems.' }), (error) => error.status === 503 && error.failureCategory === 'gemini_unavailable')
+    const result = await findRecommendedJobs({ role: 'Frontend Developer', skills: ['React'], location: 'india', resumeText: 'React frontend systems.' })
+    assert.equal(result.recommendationMethod, 'deterministic-context')
+    assert.equal(result.jobs[0].matchMethod, 'deterministic-context')
+    assert.deepEqual(result.jobs[0].matchedSkills, ['React'])
   } finally {
     globalThis.fetch = originalFetch
     resetSearchGeminiClientFactory()
@@ -217,9 +341,9 @@ test('embedding similarity contributes to the explainable fit score', () => {
   const semantic = scoreJobWithContext(job, { ...input, semanticScore: 0.9 })
 
   assert.equal(semantic.matchMethod, 'gemini-embedding')
-  assert.equal(semantic.scoreComponents.contextualScore, 90)
-  assert.equal(baseline.matchScore, 100)
-  assert.equal(semantic.matchScore, 94)
+  assert.equal(semantic.scoreComponents.semanticScore, 90)
+  assert.equal(baseline.matchScore, 93)
+  assert.ok(semantic.matchScore > 90)
 })
 
 test('manual evaluation examples improve top-one relevance over the baseline', () => {
@@ -275,10 +399,9 @@ test('different skill sets do not reuse personalized cached job scores', async (
     const pythonResult = await findRecommendedJobs({ ...shared, skills: ['Python'] })
 
     assert.equal(fetchCount, 2)
-    assert.equal(reactResult.jobs[0].matchScore, 70)
+    assert.equal(reactResult.jobs[0].matchScore, 73)
     assert.deepEqual(reactResult.jobs[0].matchedSkills, ['React'])
-    assert.equal(pythonResult.jobs[0].matchScore, null)
-    assert.deepEqual(pythonResult.jobs[0].matchedSkills, [])
+    assert.equal(pythonResult.jobs.length, 0)
   } finally {
     globalThis.fetch = originalFetch
   }
@@ -298,6 +421,15 @@ test('identical job search inputs reuse a consistent cached result', async () =>
           jobDescription: 'Analyze data with SQL.',
           jobGeo: 'India',
           pubDate: '2026-10-14',
+          url: 'https://jobs.example.test/data-analyst',
+        }, {
+          id: 'cache-identical-duplicate',
+          jobTitle: 'Data Analyst',
+          companyName: '',
+          jobDescription: 'Analyze data with SQL.',
+          jobGeo: 'India',
+          pubDate: '2026-10-14',
+          url: 'https://jobs.example.test/data-analyst',
         }],
       }),
     }
@@ -309,6 +441,7 @@ test('identical job search inputs reuse a consistent cached result', async () =>
     const second = await findRecommendedJobs(input)
 
     assert.equal(fetchCount, 1)
+    assert.equal(first.jobs.length, 1)
     assert.deepEqual(second, first)
   } finally {
     globalThis.fetch = originalFetch

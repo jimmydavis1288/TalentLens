@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import { readFile } from 'node:fs/promises'
-import { AGENT_STATES, classifyShortlist, createRecruitmentToolRegistry, matchUploadedCandidates, profileFingerprint, requirementsFromJob, rescoreCandidate, resumeFileFingerprint, scoreCandidate, sourceGroundedProfile, validateProfile, validateWeights } from '../src/services/recruitmentAgentService.js'
+import { AGENT_STATES, classifyShortlist, createRecruitmentToolRegistry, matchUploadedCandidates, profileFingerprint, requirementsFromJob, rescoreCandidate, resumeFileFingerprint, runCandidateAgent, scoreCandidate, sourceGroundedProfile, validateProfile, validateWeights } from '../src/services/recruitmentAgentService.js'
 import { isRetryableGeminiError, redactContactInformation, resetGeminiClientFactory, setGeminiClientFactory } from '../src/services/resumePipelineService.js'
-import { normalizeSkillName, skillMentionedInText, suggestJobRequirements, validateJobRequirements } from '../src/services/recruitmentAgentService.js'
+import { normalizeSkillName, registerCandidates, skillMentionedInText, suggestJobRequirements, validateJobRequirements } from '../src/services/recruitmentAgentService.js'
+import { composeRecruiterJobDescription, csvCell } from '../src/controllers/analysisController.js'
 
 test('recruitment workflow exposes a bounded, explicit sequence of states', () => {
   assert.deepEqual(AGENT_STATES, ['validate', 'extract', 'profile', 'match', 'persist', 'done'])
@@ -61,6 +62,72 @@ test('candidate matching excludes explicitly negated skill claims from scores an
   assert.deepEqual(result.missingRequiredSkills, ['python'])
   assert.equal(result.evidence[0].skill, 'react')
   assert.match(result.evidence[0].excerpt, /React/)
+})
+
+test('recruiter scoring gives partial semantic credit when Express and REST evidence supports Node backend work', () => {
+  const profile = { skills: ['Express.js', 'REST APIs'] }
+  const definitions = [{ name: 'Node.js', category: 'skill', importance: 'essential' }]
+  const result = scoreCandidate(profile, 'Built Express.js services and REST APIs for a class project.', ['Node.js'], { skills: { 'Node.js': 4 } }, definitions)
+  assert.equal(result.requirementResults[0].status, 'partial')
+  assert.equal(result.score, 50)
+  assert.deepEqual(result.matchedSkills, [])
+  assert.match(result.jobSpecificExplanation, /partial or semantic evidence/)
+})
+
+test('alternative job requirements such as MongoDB or SQL match either evidenced option', () => {
+  const result = scoreCandidate({ skills: ['MongoDB'] }, 'Built a transaction API with MongoDB.', ['MongoDB or SQL'], { skills: { 'MongoDB or SQL': 3 } }, [{ name: 'MongoDB or SQL', category: 'skill', importance: 'essential' }])
+  assert.equal(result.requirementResults[0].status, 'supported')
+  assert.equal(result.score, 100)
+})
+
+test('recruiter screening enforces a ten-resume server limit and CSV escapes formulas', async () => {
+  const uploads = Array.from({ length: 11 }, (_, index) => ({ originalname: `candidate-${index}.pdf`, buffer: Buffer.from('%PDF-1.4 synthetic test') }))
+  await assert.rejects(registerCandidates(uploads, 'server-limit-test'), { status: 400, message: /1 to 10/ })
+  assert.equal(csvCell('=HYPERLINK("https://example.invalid")'), `"'=HYPERLINK(""https://example.invalid"")"`)
+  assert.equal(csvCell('safe, candidate'), '"safe, candidate"')
+})
+
+test('recruiter role fields and pasted/uploaded descriptions are combined with source labels', () => {
+  const combined = composeRecruiterJobDescription({ pastedDescription: 'Build a safe service.', uploadedDescription: 'Use Node.js and MongoDB.', uploadedFileName: 'backend-role.pdf', jobTitle: 'Backend Engineer', domain: 'Fintech', seniority: 'Entry level', experienceRequirement: '1 year or equivalent project work' })
+  assert.match(combined, /Job title: Backend Engineer/)
+  assert.match(combined, /Experience requirement: 1 year or equivalent project work/)
+  assert.match(combined, /Pasted job description:\nBuild a safe service\./)
+  assert.match(combined, /Uploaded job description \(backend-role\.pdf\):\nUse Node\.js and MongoDB\./)
+})
+
+test('job requirement parsing falls back transparently to source-mentioned skills when Gemini is unavailable', async () => {
+  const previousKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = 'test-key'
+  setGeminiClientFactory(() => ({ models: { generateContent: async () => { throw Object.assign(new Error('Invalid API key'), { status: 403 }) } } }))
+  try {
+    const proposal = await suggestJobRequirements('Backend Engineer required: Node.js, Express.js, REST APIs, MongoDB, and Git. AWS exposure is preferred for this entry-level fintech role.')
+    assert.equal(proposal.method, 'deterministic-fallback')
+    assert.ok(proposal.requirements.includes('node.js'))
+    assert.ok(proposal.requirements.includes('rest api'))
+    assert.match(proposal.message, /AI job parser is unavailable/)
+  } finally {
+    resetGeminiClientFactory()
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = previousKey
+  }
+})
+
+test('candidate profile parsing falls back to explicit source skills and labels the result', async () => {
+  const previousKey = process.env.GEMINI_API_KEY
+  process.env.GEMINI_API_KEY = 'test-key'
+  setGeminiClientFactory(() => ({ models: { generateContent: async () => { throw Object.assign(new Error('Invalid API key'), { status: 403 }) } } }))
+  let saved
+  const text = 'Ada Example\nBackend student with Node.js and Express.js experience. Built REST APIs using MongoDB and Git. This synthetic resume has enough readable content for analysis.'
+  try {
+    const result = await runCandidateAgent({ candidateId: 'test-fallback', fileName: 'sample.pdf', text }, ['node.js', 'express', 'mongodb'], { skills: { 'node.js': 3, express: 3, mongodb: 3 } }, async (action) => action.action === 'get-cache' ? null : (saved = action.result))
+    assert.equal(result.analysisMethod, 'deterministic-fallback')
+    assert.equal(result.score, 100)
+    assert.equal(saved.analysisMethod, 'deterministic-fallback')
+  } finally {
+    resetGeminiClientFactory()
+    if (previousKey === undefined) delete process.env.GEMINI_API_KEY
+    else process.env.GEMINI_API_KEY = previousKey
+  }
 })
 
 test('requirement scoring supports uncatalogued skills, essential versus preferred weights, and evidence statuses', () => {

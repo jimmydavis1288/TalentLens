@@ -10,9 +10,10 @@ function profileText(profile = {}) {
     else if (value && typeof value === 'object' && depth < 3) Object.entries(value).forEach(([field, item]) => appendText(item, depth + 1, field))
   }
 
-  for (const field of ['professionalSummary', 'summary', 'skills', 'experience', 'projects', 'education', 'certifications']) {
+  for (const field of ['headline', 'professionalSummary', 'summary', 'skills', 'experience', 'projects', 'education', 'certifications', 'achievements']) {
     appendText(profile[field])
   }
+  if (Number.isFinite(profile.experienceYearsFromDates)) values.push(`${profile.experienceYearsFromDates} years from employment dates`)
   return values.join('\n').replace(/\s+/g, ' ').trim().slice(0, 24000)
 }
 
