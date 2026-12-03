@@ -1,4 +1,4 @@
-import { classifyGeminiError, contextualAnalysis, deterministicMatches, extractJobDescriptionText, extractResumeText, isSupportedJobDescription, isSupportedResume, normalizeResume, parseResume, redactContactInformation } from '../services/resumePipelineService.js'
+import { classifyGeminiError, contextualAnalysis, deterministicMatches, deterministicResumeProfile, extractJobDescriptionText, extractResumeText, isSupportedJobDescription, isSupportedResume, normalizeResume, parseResume, redactContactInformation } from '../services/resumePipelineService.js'
 import { scoreCareerRoles } from '../services/careerRoleScoring.js'
 import crypto from 'node:crypto'
 import RecruitmentAnalysis from '../models/RecruitmentAnalysis.js'
@@ -88,7 +88,10 @@ export async function reviewRecruitmentRequirements(req, res, next) {
   try {
     const file = req.files?.jobDescriptionFile?.[0]
     if (file && !isSupportedJobDescription(file)) return res.status(400).json({ message: 'Upload a valid PDF or DOCX job description, up to 10MB.' })
-    const rawDescription = typeof req.body.jobDescription === 'string' && req.body.jobDescription.trim() ? req.body.jobDescription : file ? await extractJobDescriptionText(file) : ''
+    const pastedDescription = typeof req.body.jobDescription === 'string' ? req.body.jobDescription.trim() : ''
+    const uploadedDescription = file ? await extractJobDescriptionText(file) : ''
+    const rawDescription = composeRecruiterJobDescription({ pastedDescription, uploadedDescription, uploadedFileName: file?.originalname, jobTitle: req.body.jobTitle, domain: req.body.domain, seniority: req.body.seniority, experienceRequirement: req.body.experienceRequirement })
+    if (!pastedDescription && !uploadedDescription) throw Object.assign(new Error('Paste a job description or upload a readable PDF/DOCX.'), { status: 400 })
     if (rawDescription.length > 20000) throw Object.assign(new Error('The job description is too long. Keep it under 20,000 characters.'), { status: 400 })
     const jobDescription = redactContactInformation(rawDescription).replace(/\s+/g, ' ').trim()
     const fingerprint = crypto.createHash('sha256').update(`${JOB_PROFILE_VERSION}\0${jobDescription}`).digest('hex')
@@ -101,6 +104,8 @@ export async function reviewRecruitmentRequirements(req, res, next) {
     }
     result.jobDescription = jobDescription
     if (!result.requirements.length) result.message = 'No requirements were suggested. Add only requirements explicitly supported by the job description.'
+    if (pastedDescription && uploadedDescription) result.message = `${result.message} Pasted text and the uploaded file were combined before analysis.`
+    else if (uploadedDescription) result.message = `${result.message} The uploaded file text was combined with the recruiter-provided role fields.`
     return res.json(result)
   } catch (error) { return next(error) }
 }
@@ -117,6 +122,19 @@ export function validateShortlistCriteria(value = {}) {
   const minimumEvidenceCoverage = Number(value.minimumEvidenceCoverage ?? 50)
   if (!Number.isFinite(minimumFitScore) || minimumFitScore < 0 || minimumFitScore > 100 || !Number.isFinite(minimumEvidenceCoverage) || minimumEvidenceCoverage < 0 || minimumEvidenceCoverage > 100) throw Object.assign(new Error('Shortlist score and evidence thresholds must be between 0 and 100.'), { status: 400 })
   return { minimumFitScore, minimumEvidenceCoverage }
+}
+
+export function composeRecruiterJobDescription({ pastedDescription = '', uploadedDescription = '', uploadedFileName = '', jobTitle = '', domain = '', seniority = '', experienceRequirement = '' } = {}) {
+  const fields = [['Job title', jobTitle], ['Domain', domain], ['Seniority', seniority], ['Experience requirement', experienceRequirement]]
+    .map(([label, value]) => [label, typeof value === 'string' ? value.trim().slice(0, 200) : ''])
+    .filter(([, value]) => value)
+    .map(([label, value]) => `${label}: ${value}`)
+  const context = fields.length ? `Recruiter-provided role context:\n${fields.join('\n')}` : ''
+  const descriptions = [
+    pastedDescription.trim() && `Pasted job description:\n${pastedDescription.trim()}`,
+    uploadedDescription.trim() && `Uploaded job description (${String(uploadedFileName).slice(0, 200)}):\n${uploadedDescription.trim()}`,
+  ].filter(Boolean).join('\n\n')
+  return [context, descriptions].filter(Boolean).join('\n\n')
 }
 
 function validateReviewedJobProfile(profile, jobDescription, selectedNames) {
@@ -143,7 +161,40 @@ function validateReviewedJobProfile(profile, jobDescription, selectedNames) {
 }
 
 function ranked(analysis) {
-    return [...(analysis?.candidates || [])].filter((candidate) => candidate.status === 'completed').sort((a, b) => (b.score ?? -1) - (a.score ?? -1)).map((candidate) => ({ candidateId: candidate.candidateId, fileName: candidate.fileName, name: candidate.profile?.name || 'Name not provided', profile: candidate.profile, score: candidate.score, scoreBreakdown: candidate.scoreBreakdown, evidenceCoverage: candidate.evidenceCoverage, evidenceConfidence: candidate.evidenceConfidence, matchedSkills: candidate.matchedSkills, missingRequiredSkills: candidate.missingRequiredSkills, evidence: candidate.evidence, requirementResults: candidate.requirementResults, reviewFlags: candidate.reviewFlags, shortlistStatus: candidate.shortlistStatus, shortlistReasons: candidate.shortlistReasons, jobSpecificExplanation: candidate.jobSpecificExplanation, analysisMethod: candidate.analysisMethod, status: candidate.status }))
+    return [...(analysis?.candidates || [])].filter((candidate) => candidate.status === 'completed').sort((a, b) => (b.score ?? -1) - (a.score ?? -1)).map((candidate, index) => {
+      const requirementResults = candidate.requirementResults || []
+      const missing = requirementResults.filter((item) => item.status !== 'supported')
+      const matchedPreferredSkills = requirementResults.filter((item) => item.category === 'skill' && item.importance === 'preferred' && item.status === 'supported').map((item) => item.name)
+      const missingPreferredSkills = missing.filter((item) => item.category === 'skill' && item.importance === 'preferred').map((item) => item.name)
+      const gaps = missing.map((item) => ({ requirement: item.name, status: item.status, importance: item.importance }))
+      const recommendationCategory = candidate.shortlistStatus === 'shortlisted' ? 'Strong Match' : candidate.shortlistStatus === 'not_shortlisted' ? 'Low Match' : 'Potential Match'
+      return { rank: index + 1, candidateId: candidate.candidateId, fileName: candidate.fileName, name: candidate.profile?.name || `Candidate ${String(index + 1).padStart(2, '0')}`, profile: candidate.profile, score: candidate.score, scoreBreakdown: candidate.scoreBreakdown, evidenceCoverage: candidate.evidenceCoverage, evidenceConfidence: candidate.evidenceConfidence, matchedSkills: candidate.matchedSkills, matchedRequiredSkills: requirementResults.filter((item) => item.category === 'skill' && item.importance !== 'preferred' && item.status === 'supported').map((item) => item.name), matchedPreferredSkills, missingRequiredSkills: candidate.missingRequiredSkills, missingPreferredSkills, relevantProjects: candidate.profile?.projects || [], relevantExperience: candidate.profile?.experience || [], education: candidate.profile?.education || [], strengths: (candidate.evidence || []).map((item) => `${item.skill}: ${item.excerpt}`), potentialGaps: gaps, evidence: candidate.evidence, requirementResults, reviewFlags: candidate.reviewFlags, shortlistStatus: candidate.shortlistStatus, recommendationCategory, shortlistReasons: candidate.shortlistReasons, jobSpecificExplanation: candidate.jobSpecificExplanation, analysisMethod: candidate.analysisMethod, status: candidate.status }
+    })
+}
+
+export const csvCell = (value) => {
+  let text = value == null ? '' : typeof value === 'string' ? value : JSON.stringify(value)
+  if (/^[\s\u0000-\u001f]*[=+@-]/.test(text)) text = `'${text}`
+  return `"${text.replaceAll('"', '""')}"`
+}
+
+export async function exportRecruitmentAnalysis(req, res, next) {
+  try {
+    const analysis = await findOwnedRecruitmentAnalysis(RecruitmentAnalysis, req.params.id, req.user.id)
+    if (!analysis) return res.status(404).json({ message: 'Analysis not found.' })
+    const rows = ranked(analysis)
+    const columns = [
+      ['Rank', (candidate) => candidate.rank], ['Candidate', (candidate) => candidate.name], ['Resume filename', (candidate) => candidate.fileName],
+      ['Fit score', (candidate) => candidate.score], ['Recommendation category', (candidate) => candidate.recommendationCategory], ['Status', (candidate) => candidate.shortlistStatus], ['Matched required skills', (candidate) => candidate.matchedRequiredSkills], ['Matched preferred skills', (candidate) => candidate.matchedPreferredSkills],
+      ['Missing or unverified required skills', (candidate) => candidate.missingRequiredSkills], ['Missing or unverified preferred skills', (candidate) => candidate.missingPreferredSkills], ['Potential gaps', (candidate) => candidate.potentialGaps], ['Evidence coverage', (candidate) => candidate.evidenceCoverage],
+      ['Score breakdown', (candidate) => candidate.scoreBreakdown], ['Explanation', (candidate) => candidate.jobSpecificExplanation],
+    ]
+    const csv = [columns.map(([name]) => csvCell(name)).join(','), ...rows.map((candidate) => columns.map(([, get]) => csvCell(get(candidate))).join(','))].join('\r\n')
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8')
+    res.setHeader('Content-Disposition', `attachment; filename="talentlens-ranking-${String(analysis._id)}.csv"`)
+    res.setHeader('Cache-Control', 'no-store')
+    return res.send(`\uFEFF${csv}`)
+  } catch (error) { return next(error) }
 }
 
 export function classifyRecruitmentFailure(error) {
@@ -291,8 +342,11 @@ export async function analyzeResume(req, res, next) {
   try {
     if (!req.file || !isSupportedResume(req.file)) return res.status(400).json({ success: false, code: 'UNSUPPORTED_RESUME', message: 'Upload a valid PDF or DOCX resume.' })
     const text = await extractResumeText(req.file)
-    const resume = normalizeResume(await parseResume(text))
-    const matches = deterministicMatches(resume)
+    const parsedResume = await parseResume(text)
+    const textSkills = deterministicResumeProfile(text).skills
+    const knownSkills = Array.isArray(parsedResume.skills) ? parsedResume.skills : []
+    const resume = normalizeResume({ ...parsedResume, skills: [...new Map([...knownSkills, ...textSkills].filter((skill) => typeof skill === 'string' && skill.trim()).map((skill) => [skill.toLowerCase(), skill])).values()] })
+    const matches = deterministicMatches(resume, text)
     const ai = await contextualAnalysis(resume, matches)
     const roles = scoreCareerRoles(matches, ai)
     if (!roles.length) throw Object.assign(new Error('We could not identify supported skills or a role match from this resume. Add clearly labeled skills or upload a readable resume.'), { status: 422, code: 'INSUFFICIENT_RESUME_EVIDENCE' })

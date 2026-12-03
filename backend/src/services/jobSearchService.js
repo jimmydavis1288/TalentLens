@@ -1,8 +1,8 @@
 import { createHash } from 'node:crypto'
 import { GoogleGenAI } from '@google/genai'
 import jobRoles from '../data/jobRoles.js'
-import { classifyGeminiError, withGeminiRetry } from './resumePipelineService.js'
-import { detectJobDomain, weightedSkillScore } from './domainWeighting.js'
+import { classifyGeminiError, redactContactInformation, withGeminiRetry } from './resumePipelineService.js'
+import { detectJobDomain } from './domainWeighting.js'
 import { getSkillCatalog } from './skillCatalogService.js'
 import Skill from '../models/Skill.js'
 import mongoose from 'mongoose'
@@ -14,7 +14,92 @@ const normalizedSkill = (skill = '') => skill.toLowerCase().replace(/react\s*\.?
 const roleWords = (role = '') => role.toLowerCase().split(/\W+/).filter((word) => word.length > 2 && !['developer', 'engineer', 'software', 'senior', 'junior', 'full', 'stack'].includes(word))
 const embeddingModel = () => process.env.GEMINI_EMBEDDING_MODEL || 'gemini-embedding-001'
 const stopWords = new Set('a an and are as at be been by for from had has have in into is it its of on or our that the their then this to was were will with we you your'.split(' '))
+const defaultMatchWeights = Object.freeze({ skills: 0.4, role: 0.15, responsibilities: 0.2, experience: 0.1, semantic: 0.15, location: 0.06, recency: 0.04 })
 let createGeminiClient = () => new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
+
+export function getJobMatchWeights() {
+  let configured = {}
+  try {
+    const parsed = process.env.JOB_MATCH_WEIGHTS ? JSON.parse(process.env.JOB_MATCH_WEIGHTS) : {}
+    configured = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {}
+  } catch { configured = {} }
+  const weights = { ...defaultMatchWeights }
+  for (const key of Object.keys(weights)) {
+    const value = Number(configured[key])
+    if (Number.isFinite(value) && value >= 0 && value <= 1) weights[key] = value
+  }
+  const total = Object.values(weights).reduce((sum, value) => sum + value, 0)
+  return total > 0 ? Object.fromEntries(Object.entries(weights).map(([key, value]) => [key, value / total])) : defaultMatchWeights
+}
+
+function weightedAvailableScore(components, weights) {
+  const available = Object.entries(components).filter(([, value]) => Number.isFinite(value))
+  const totalWeight = available.reduce((sum, [key]) => sum + weights[key], 0)
+  return totalWeight ? boundedScore(available.reduce((sum, [key, value]) => sum + value * weights[key], 0) / totalWeight) : null
+}
+
+function skillFit(jobText, skills, skillCatalog) {
+  const jobSkills = skillCatalog.filter((skill) => skillOccursInText(skill, jobText))
+  const candidateKeys = new Set(skills.map(normalizedSkill))
+  const candidateLabels = new Map(skills.map((skill) => [normalizedSkill(skill), skill]))
+  const required = []
+  const preferred = []
+  for (const skill of jobSkills) {
+    const variants = [skill.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')]
+    const index = variants.map((variant) => jobText.search(new RegExp(`\\b${variant}\\b`, 'i'))).find((value) => value >= 0) ?? -1
+    const context = index >= 0 ? jobText.slice(Math.max(0, index - 100), index + skill.length + 100) : ''
+    const item = { skill, matched: candidateKeys.has(normalizedSkill(skill)) }
+    if (/\b(?:required|must(?:-have)?|essential|minimum|need to have)\b/i.test(context)) required.push(item)
+    else preferred.push(item)
+  }
+  if (!jobSkills.length) return { score: null, matched: [], missingRequired: [], required: [], preferred: [] }
+  const total = required.length * 2 + preferred.length
+  const covered = required.filter((item) => item.matched).length * 2 + preferred.filter((item) => item.matched).length
+  const unmatched = jobSkills.filter((skill) => !candidateKeys.has(normalizedSkill(skill)))
+  return {
+    score: total ? Math.round((covered / total) * 100) : null,
+    matched: jobSkills.filter((skill) => candidateKeys.has(normalizedSkill(skill))).map((skill) => candidateLabels.get(normalizedSkill(skill)) || skill),
+    missing: unmatched,
+    missingRequired: required.filter((item) => !item.matched).map((item) => item.skill),
+    missingPreferred: preferred.filter((item) => !item.matched).map((item) => item.skill),
+    required: required.map((item) => item.skill),
+    preferred: preferred.map((item) => item.skill),
+  }
+}
+
+function experienceAlignment(resumeText, jobText) {
+  const resumeYears = resumeText.match(/\b(\d{1,2}(?:\.\d+)?)\s+years? from employment dates\b/i)?.[1] || resumeText.match(/\b(?:over\s+|more than\s+)?(\d{1,2})\+?\s+years?\b/i)?.[1]
+  const jobYears = jobText.match(/\b(?:minimum of\s+|at least\s+|minimum\s+)?(\d{1,2})\+?\s+years?\b/i)?.[1]
+  if (resumeYears && jobYears) return Number(resumeYears) >= Number(jobYears) ? 100 : Math.round((Number(resumeYears) / Number(jobYears)) * 100)
+  if (/\b(?:senior|staff|principal|lead)\b/.test(jobText.toLowerCase()) && (Number(resumeYears) >= 5 || /\b(?:senior|staff|principal|lead|manager)\b/.test(resumeText.toLowerCase()))) return 85
+  if (/\b(?:intern|entry level|junior)\b/.test(jobText.toLowerCase()) && /\b(?:intern|entry level|junior|graduate)\b/.test(resumeText.toLowerCase())) return 85
+  return null
+}
+
+function resumeEvidence(resumeText, skills, role) {
+  const terms = [...skills, ...roleWords(role)]
+  return String(resumeText || '').split(/(?<=[.!?])\s+|\n+/).map((item) => item.trim()).filter((item) => item && terms.some((term) => skillOccursInText(term, item) || item.toLowerCase().includes(term.toLowerCase()))).slice(0, 3).map((item) => redactContactInformation(item.slice(0, 280)))
+}
+
+function normalizeAndDeduplicateJobs(jobs = []) {
+  const seen = new Set()
+  return jobs.filter((item) => item && typeof item === 'object').map((job) => {
+    const title = clean(String(job.jobTitle || job.title || ''))
+    const companyName = clean(String(job.companyName || job.company || ''))
+    const jobDescription = clean(String(job.jobDescription || job.jobExcerpt || job.description || ''))
+    const url = typeof job.url === 'string' && /^https?:\/\//i.test(job.url) ? job.url : ''
+    const id = String(job.id || url || `${title}|${companyName}|${job.jobGeo || job.location || ''}`).toLowerCase()
+    return { ...job, id, jobTitle: title, companyName, jobDescription, jobGeo: clean(String(job.jobGeo || job.location || '')), url }
+  }).filter((job) => {
+    const keys = [
+      job.url && job.url.replace(/#.*$/, '').replace(/\/$/, '').toLowerCase(),
+      `${job.jobTitle}|${job.companyName}|${job.jobGeo}`.toLowerCase(),
+    ].filter(Boolean)
+    if (!job.jobTitle || keys.some((key) => seen.has(key))) return false
+    keys.forEach((key) => seen.add(key))
+    return true
+  })
+}
 
 export function setGeminiClientFactory(factory) {
   if (typeof factory !== 'function') throw new TypeError('A Gemini client factory must be a function.')
@@ -25,23 +110,45 @@ export function resetGeminiClientFactory() {
   createGeminiClient = () => new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY })
 }
 
-export function scoreJob(job, { role, skills = [], location = 'india' }) {
-  const title = job.jobTitle || ''; const text = clean(`${title} ${job.jobDescription || ''}`).toLowerCase(); const originalLocation = job.jobGeo || ''; const geographicScore = geographyScore(originalLocation, location)
-  const candidateSkills = skills.filter((skill) => typeof skill === 'string' && skill.trim()).map((skill) => ({ label: skill.trim(), normalized: normalizedSkill(skill) })).filter((skill) => skill.normalized)
-  const matchedSkills = candidateSkills.filter((skill) => skillOccursInText(skill.label, text)).map((skill) => skill.label)
-  const relevantWords = roleWords(role); const titleWords = title.toLowerCase(); const matchedRoleWords = relevantWords.filter((word) => titleWords.includes(word) || text.includes(word)); const roleScore = relevantWords.length ? Math.round((matchedRoleWords.length / relevantWords.length) * 30) : 0
-  const domain = detectJobDomain({ jobTitle: title, jobDescription: job.jobDescription || '' })
-  const skillScore = candidateSkills.length ? Math.round((matchedSkills.length / candidateSkills.length) * 70) : null
-  const domainWeightedSkillScore = candidateSkills.length ? weightedSkillScore(candidateSkills.map(({ label }) => label), matchedSkills, domain) : null
-  const calculatedScore = skillScore === null ? roleScore : Math.min(100, skillScore + roleScore)
-  // A zero provides no useful matching evidence, so it is intentionally unavailable to the UI.
-  const matchScore = calculatedScore > 0 ? calculatedScore : null
-  const rankingScore = (matchScore ?? 0) * 0.6
-  const weightedScore = domain && domainWeightedSkillScore !== null ? boundedScore(roleScore + domainWeightedSkillScore) : boundedScore(matchScore)
+export function scoreJob(job, { role, skills = [], location = 'india', resumeText = '', semanticScore = null, skillCatalog = getSkillCatalog() }) {
+  const title = job.jobTitle || ''
+  const jobDescription = clean(job.jobDescription || job.jobExcerpt || '')
+  const text = clean(`${title} ${job.jobLevel || ''} ${jobDescription}`).toLowerCase()
+  const originalLocation = job.jobGeo || ''
+  const geographicScore = geographyScore(originalLocation, location)
+  const profileSkills = [...new Map([...(resumeText ? skillCatalog.filter((skill) => skillOccursInText(skill, resumeText)) : []), ...skills].map((skill) => [normalizedSkill(skill), skill])).values()]
+  const requirements = skillFit(text, profileSkills, skillCatalog)
+  const titleTerms = roleWords(role)
+  const titleScore = titleTerms.length ? Math.round(titleTerms.filter((term) => title.toLowerCase().includes(term)).length / titleTerms.length * 100) : null
+  const responsibilitiesScore = resumeText ? contextualOverlapScore(resumeText, text) : null
+  const experienceScore = experienceAlignment(resumeText, text)
+  const embeddingScore = Number.isFinite(semanticScore) ? Math.round(Math.max(0, Math.min(1, semanticScore)) * 100) : null
+  const weights = getJobMatchWeights()
+  const matchingWeights = { skills: weights.skills, role: weights.role, responsibilities: weights.responsibilities, experience: weights.experience, semantic: weights.semantic }
+  const components = { skills: requirements.score, role: titleScore, responsibilities: responsibilitiesScore, experience: experienceScore, semantic: embeddingScore }
+  const availableBaselineWeight = ['skills', 'role', 'experience'].reduce((sum, key) => sum + (Number.isFinite(components[key]) ? matchingWeights[key] : 0), 0)
+  const availableContextWeight = ['responsibilities', 'semantic'].reduce((sum, key) => sum + (Number.isFinite(components[key]) ? matchingWeights[key] : 0), 0)
+  const availableWeight = availableBaselineWeight + availableContextWeight
+  const baselineWeight = availableWeight ? availableBaselineWeight / availableWeight : 0
+  const contextualWeight = availableWeight ? availableContextWeight / availableWeight : 0
+  const contextualScore = weightedAvailableScore({ responsibilities: responsibilitiesScore, semantic: embeddingScore }, matchingWeights)
+  const availableMatchingSignals = Object.values(components).filter(Number.isFinite).length
+  const rawMatchScore = weightedAvailableScore(components, matchingWeights)
+  // A title by itself is weak evidence and cannot produce a high match score.
+  const matchScore = availableMatchingSignals === 1 && Number.isFinite(titleScore) ? Math.min(45, rawMatchScore) : rawMatchScore
   const dateValue = job.pubDate ? new Date(job.pubDate).getTime() : null
   const recencyScore = Number.isFinite(dateValue) ? Math.max(0, 100 - Math.max(0, (Date.now() - dateValue) / 86400000) * 3) : 50
-  const finalScore = boundedScore(rankingScore + geographicScore * 0.25 + recencyScore * 0.15)
-  return { id: job.id, title, company: job.companyName, location: originalLocation, originalLocation, type: job.jobType || [], level: job.jobLevel, excerpt: job.jobExcerpt || clean(job.jobDescription), publishedAt: job.pubDate, url: job.url, source: 'Jobicy', matchScore: boundedScore(matchScore), geographicScore: boundedScore(geographicScore), matchedSkills, missingSkills: [], domain, domainWeightedScore: weightedScore, finalScore }
+  const finalScore = matchScore === null ? 0 : weightedAvailableScore({ match: matchScore, location: geographicScore, recency: recencyScore }, { match: 0.9, location: weights.location, recency: weights.recency })
+  const domain = detectJobDomain({ jobTitle: title, jobDescription })
+  return {
+    id: job.id, title, company: job.companyName, location: originalLocation, originalLocation,
+    type: job.jobType || [], level: job.jobLevel, excerpt: job.jobExcerpt || jobDescription,
+    publishedAt: job.pubDate, url: job.url, source: 'Jobicy',
+    matchScore: matchScore > 0 ? matchScore : null, geographicScore, matchedSkills: requirements.matched,
+    missingSkills: requirements.missingRequired, missingRequiredSkills: requirements.missingRequired, unverifiedSkills: requirements.missing, unverifiedPreferredSkills: requirements.missingPreferred,
+    domain, domainWeightedScore: requirements.score, finalScore,
+    scoreComponents: { baselineScore: matchScore, domainWeightedScore: requirements.score, skillScore: requirements.score, roleScore: titleScore, responsibilitiesScore, experienceScore, semanticScore: embeddingScore, contextualScore, baselineWeight, contextualWeight, locationScore: geographicScore, recencyScore, weights },
+  }
 }
 
 export function cosineSimilarity(left, right) {
@@ -66,40 +173,19 @@ export function contextualOverlapScore(resumeText, jobText) {
 }
 
 export function scoreJobWithContext(job, { role, skills = [], location = 'india', resumeText = '', semanticScore = null, skillCatalog = getSkillCatalog() }) {
-  const baseline = scoreJob(job, { role, skills, location })
-  const jobText = clean(`${job.jobTitle || ''} ${job.jobDescription || ''}`)
-  const candidateSkills = skills.filter((skill) => typeof skill === 'string' && skill.trim())
-  const normalizedJobSkills = new Set(skillCatalog.filter((skill) => skillOccursInText(skill, jobText)).map(normalizedSkill))
-  const candidateSkillKeys = new Set(candidateSkills.map(normalizedSkill))
-  const matchedSkills = candidateSkills.filter((skill) => skillOccursInText(skill, jobText))
-  const missingSkills = skillCatalog.filter((skill) => normalizedJobSkills.has(normalizedSkill(skill)) && !candidateSkillKeys.has(normalizedSkill(skill)))
-  const hasEmbedding = Number.isFinite(semanticScore)
-  const contextualScore = hasEmbedding ? Math.round(Math.max(0, Math.min(1, semanticScore)) * 100) : contextualOverlapScore(resumeText, jobText)
-  const baselineScore = baseline.matchScore
-  const weightedBaselineScore = baseline.domainWeightedScore
-  const baselineWeight = hasEmbedding ? 0.35 : resumeText ? 0.4 : 1
-  const contextualWeight = 1 - baselineWeight
-  const matchScore = boundedScore((weightedBaselineScore ?? 0) * baselineWeight + contextualScore * contextualWeight)
-  const dateValue = job.pubDate ? new Date(job.pubDate).getTime() : null
-  const recencyScore = Number.isFinite(dateValue) ? Math.max(0, 100 - Math.max(0, (Date.now() - dateValue) / 86400000) * 3) : 50
-  const finalScore = boundedScore((matchScore ?? 0) * 0.6 + baseline.geographicScore * 0.25 + recencyScore * 0.15)
-
+  const baseline = scoreJob(job, { role, skills, location, resumeText, semanticScore, skillCatalog })
+  const matchedSkills = baseline.matchedSkills || []
+  const missingSkills = baseline.missingRequiredSkills || []
+  const relevantResumeEvidence = resumeEvidence(resumeText, matchedSkills, role)
+  const explanation = matchedSkills.length
+    ? `Matches ${matchedSkills.slice(0, 4).join(', ')}${relevantResumeEvidence.length ? `, supported by ${relevantResumeEvidence[0]}` : ''}.`
+    : relevantResumeEvidence.length ? `Relevant experience evidence: ${relevantResumeEvidence[0]}.` : 'Limited matching evidence is available in the resume and job description.'
   return {
     ...baseline,
-    matchScore: matchScore > 0 ? matchScore : null,
-    matchedSkills,
-    missingSkills,
-    finalScore,
-    matchMethod: hasEmbedding ? 'gemini-embedding' : resumeText ? 'deterministic-context' : 'keyword-baseline',
-    scoreComponents: {
-      baselineScore,
-      domainWeightedScore: weightedBaselineScore,
-      contextualScore: boundedScore(contextualScore),
-      baselineWeight,
-      contextualWeight,
-      locationScore: baseline.geographicScore,
-      recencyScore,
-    },
+    matchMethod: Number.isFinite(semanticScore) ? 'gemini-embedding' : resumeText ? 'deterministic-context' : 'keyword-baseline',
+    relevantResumeEvidence,
+    experienceAlignment: Number.isFinite(baseline.scoreComponents.experienceScore) ? baseline.scoreComponents.experienceScore : null,
+    explanation,
   }
 }
 
@@ -112,6 +198,11 @@ function skillOccursInText(skill, text) {
     mongodb: ['mongodb', 'mongo\\s*db'],
     javascript: ['javascript', 'java\\s*script'],
     typescript: ['typescript', 'type\\s*script'],
+    cicd: ['ci\\s*/?\\s*cd', 'continuous integration', 'continuous delivery', 'continuous deployment'],
+    restapi: ['rest(?:\\s*ful)?\\s*apis?'],
+    kubernetes: ['kubernetes', 'k8s'],
+    cloudformation: ['cloudformation', 'cloud formation'],
+    shellscript: ['shell scripting', 'shell scripts?', 'bash scripting'],
   }[key] || [String(skill).replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+')]
   return variants.some((variant) => new RegExp(`(^|[^a-z0-9])${variant}(?=$|[^a-z0-9])`, 'i').test(text))
 }
@@ -140,32 +231,36 @@ async function embedTexts(texts) {
 export async function findRecommendedJobs({ role, skills = [], location = 'india', tag = '', resumeText = '' }) {
   const profileHash = createHash('sha256').update(resumeText).digest('hex')
   const usesEmbeddings = Boolean(resumeText)
-  if (usesEmbeddings && !process.env.GEMINI_API_KEY) throw Object.assign(new Error('Job recommendations require Gemini configuration.'), { status: 503, code: 'GEMINI_NOT_CONFIGURED', failureCategory: 'gemini_not_configured' })
+  const canUseEmbeddings = usesEmbeddings && Boolean(process.env.GEMINI_API_KEY)
   const storedSkills = mongoose.connection.readyState === 1 ? await Skill.find({}, { name: 1, _id: 0 }).lean().catch(() => []) : []
   const skillCatalog = [...new Set([...getSkillCatalog(), ...storedSkills.map(({ name }) => name)])]
-  const key = JSON.stringify({ role, skills, location, tag, profileHash, skillCatalog, embeddingModel: usesEmbeddings ? embeddingModel() : null })
+  const key = JSON.stringify({ role, skills, location, tag, profileHash, skillCatalog, embeddingModel: canUseEmbeddings ? embeddingModel() : null })
   const cached = cache.get(key)
   if (cached && cached.expires > Date.now()) return cached.value
   const params = new URLSearchParams({ count: '50', tag: tag || role })
   try {
     const response = await fetch(`https://jobicy.com/api/v2/remote-jobs?${params}`); if (!response.ok) throw new Error('Jobicy unavailable')
-    const jobs = (await response.json()).jobs || []
-    const eligible = jobs.map((job) => ({ job, baseline: scoreJob(job, { role, skills, location }) }))
+    const jobs = normalizeAndDeduplicateJobs((await response.json())?.jobs)
+    const eligible = jobs.map((job) => ({ job, baseline: scoreJob(job, { role, skills, location, resumeText, skillCatalog }) }))
       .filter(({ baseline }) => baseline.geographicScore > 0)
       .sort((a, b) => b.baseline.finalScore - a.baseline.finalScore)
       .slice(0, 20)
-    if (usesEmbeddings && eligible.length) {
-      const embeddings = await embedTexts([resumeText, ...eligible.map(({ job }) => clean(`${job.jobTitle || ''} ${job.jobDescription || ''}`))])
-      const value = eligible.map(({ job }, index) => {
-        const similarity = cosineSimilarity(embeddings[0], embeddings[index + 1])
-        if (!Number.isFinite(similarity)) throw Object.assign(new Error('Gemini returned invalid recommendation embeddings.'), { status: 502, code: 'GEMINI_INVALID_RESPONSE', failureCategory: 'gemini_invalid_response' })
-        return scoreJobWithContext(job, { role, skills, location, resumeText, semanticScore: (similarity + 1) / 2, skillCatalog })
-      }).sort((a, b) => b.finalScore - a.finalScore).slice(0, 8)
-      const result = { source: 'Jobicy', jobs: value, fallbackSearchLinks: fallbackLinks(role) }; cache.set(key, { value: result, expires: Date.now() + 15 * 60 * 1000 }); return result
+    if (canUseEmbeddings && eligible.length) {
+      try {
+        const embeddings = await embedTexts([resumeText, ...eligible.map(({ job }) => clean(`${job.jobTitle || ''} ${job.jobDescription || ''}`))])
+        const value = eligible.map(({ job }, index) => {
+          const similarity = cosineSimilarity(embeddings[0], embeddings[index + 1])
+          if (!Number.isFinite(similarity)) throw Object.assign(new Error('Gemini returned invalid recommendation embeddings.'), { status: 502, code: 'GEMINI_INVALID_RESPONSE', failureCategory: 'gemini_invalid_response' })
+          return scoreJobWithContext(job, { role, skills, location, resumeText, semanticScore: (similarity + 1) / 2, skillCatalog })
+        }).filter((job) => job.matchScore !== null).sort((a, b) => b.finalScore - a.finalScore).slice(0, 8)
+        const result = { source: 'Jobicy', jobs: value, recommendationMethod: 'gemini-embedding', fallbackSearchLinks: fallbackLinks(role) }; cache.set(key, { value: result, expires: Date.now() + 15 * 60 * 1000 }); return result
+      } catch (error) {
+        console.warn('[Jobs] embedding unavailable; using deterministic context scoring', { category: error?.failureCategory || classifyGeminiError(error) })
+      }
     }
-    const value = eligible.map(({ job }) => scoreJobWithContext(job, { role, skills, location, skillCatalog }))
-      .sort((a, b) => b.finalScore - a.finalScore).slice(0, 8)
-    const result = { source: 'Jobicy', jobs: value, fallbackSearchLinks: fallbackLinks(role) }; cache.set(key, { value: result, expires: Date.now() + 15 * 60 * 1000 }); return result
+    const value = eligible.map(({ job }) => scoreJobWithContext(job, { role, skills, location, resumeText, skillCatalog }))
+      .filter((job) => job.matchScore !== null).sort((a, b) => b.finalScore - a.finalScore).slice(0, 8)
+    const result = { source: 'Jobicy', jobs: value, recommendationMethod: 'deterministic-context', fallbackSearchLinks: fallbackLinks(role) }; cache.set(key, { value: result, expires: Date.now() + 15 * 60 * 1000 }); return result
   } catch (error) {
     if (usesEmbeddings) throw error
     return { source: null, jobs: [], fallbackSearchLinks: fallbackLinks(role) }

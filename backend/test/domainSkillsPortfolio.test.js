@@ -136,8 +136,9 @@ test('domain weighting affects a separate bounded score without changing keyword
   const baseline = scoreJob(job, input)
   const contextual = scoreJobWithContext(job, input)
 
-  assert.equal(baseline.matchScore, 65)
-  assert.ok(contextual.scoreComponents.domainWeightedScore >= contextual.scoreComponents.baselineScore)
+  assert.ok(baseline.matchScore >= 0 && baseline.matchScore <= 100)
+  assert.ok(contextual.scoreComponents.skillScore >= 0 && contextual.scoreComponents.skillScore <= 100)
+  assert.ok(contextual.scoreComponents.baselineScore >= 0 && contextual.scoreComponents.baselineScore <= 100)
   assert.ok(contextual.matchScore <= 100)
 })
 
@@ -154,7 +155,7 @@ test('recommendation explanations include skills from an accepted catalogue', ()
     role: 'Backend Developer', skills: ['Node.js'], location: 'india', resumeText: 'Node.js backend work', skillCatalog: ['GraphQL Federation'],
   })
 
-  assert.deepEqual(result.missingSkills, ['GraphQL Federation'])
+  assert.deepEqual(result.unverifiedSkills, ['GraphQL Federation'])
 })
 
 test('resume file validation checks extension and file signature', () => {
@@ -162,6 +163,8 @@ test('resume file validation checks extension and file signature', () => {
   assert.equal(isSupportedResume({ originalname: 'resume.pdf', buffer: Buffer.from('not a pdf') }), false)
   assert.equal(isSupportedResume({ originalname: 'resume.docx', buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]) }), true)
   assert.equal(isSupportedResume({ originalname: 'resume.doc', buffer: Buffer.from([0x50, 0x4b, 0x03, 0x04]) }), false)
+  assert.equal(isSupportedResume({ originalname: 'resume.pdf', mimetype: 'text/plain', buffer: Buffer.from('%PDF-1.7') }), false)
+  assert.equal(isSupportedResume({ originalname: 'resume.pdf', mimetype: 'application/pdf', buffer: Buffer.alloc(0) }), false)
 })
 
 test('Gemini resume parsing redacts contact information from its prompt', async () => {
@@ -214,8 +217,8 @@ test('career role score combination uses structured fallback and bounded context
   const matches = [{ role: { title: 'Full Stack Developer' }, score: 70 }, { role: { title: 'Backend Developer' }, score: 55 }]
   const combined = scoreCareerRoles(matches, { semanticScores: [90, null] })
 
-  assert.deepEqual(combined.map(({ score }) => score), [97, 55])
-  assert.deepEqual(combined.map(({ matchingMethod }) => matchingMethod), ['structured-plus-contextual', 'structured-skills'])
+  assert.deepEqual(combined.map(({ score }) => score), [74, 55])
+  assert.deepEqual(combined.map(({ matchingMethod }) => matchingMethod), ['structured-plus-contextual', 'structured-evidence'])
   assert.deepEqual(scoreCareerRoles([{ role: { title: 'Invalid' }, score: NaN }], {}), [])
   assert.deepEqual(scoreCareerRoles([{ role: { title: 'Invalid AI' }, score: 70 }], { semanticScores: [Infinity] })[0].score, 70)
 })

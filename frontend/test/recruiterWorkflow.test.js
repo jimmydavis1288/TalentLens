@@ -23,6 +23,7 @@ test('recruiter workflow exposes job document/text, explicit requirement review,
   assert.match(markup, /Analyze job description/)
   assert.match(markup, /Step 2 · Student resumes/)
   assert.match(markup, /Upload student resumes/)
+  assert.match(markup, /maximum 10 files/)
   assert.match(markup, /Build an evidence-backed shortlist/)
 })
 
@@ -34,4 +35,6 @@ test('recruiter result view renders requirement priorities, candidate evidence, 
   assert.match(source, /not a hiring probability/)
   assert.match(source, /shortlistStatus/)
   assert.match(source, /evidenceCoverage/)
+  assert.match(source, /Export ranking CSV/)
+  assert.match(source, /Candidate comparison/)
 })

@@ -178,6 +178,7 @@ test('recruitment HTTP API enforces auth, ownership, mappings, recovery, idempot
     ['/recruiter/analyses/000000000000000000000001', 'GET'],
     ['/recruiter/analyses/000000000000000000000001/status', 'GET'],
     ['/recruiter/analyses/000000000000000000000001/rankings', 'GET'],
+    ['/recruiter/analyses/000000000000000000000001/export', 'GET'],
     ['/recruiter/analyses/000000000000000000000001/weights', 'PATCH', JSON.stringify({ weights: {} })],
     ['/recruiter/analyses/000000000000000000000001/resume', 'POST', new FormData()],
   ]
@@ -187,6 +188,12 @@ test('recruitment HTTP API enforces auth, ownership, mappings, recovery, idempot
     const wrongRole = await call(route, { method, body: method === 'POST' && route.endsWith('/requirements') ? JSON.stringify({ jobDescription }) : body, token: seekerToken })
     assert.equal(wrongRole.status, 403, `${method} ${route} rejects job-seeker role`)
   }
+
+  const oversizedBatch = new FormData()
+  oversizedBatch.append('jobDescription', jobDescription)
+  for (let index = 0; index < 11; index += 1) oversizedBatch.append('resumes', createTextPdf(resumeText(`Candidate ${index + 1}`, 'React')), `candidate-${index + 1}.pdf`)
+  const oversizedResponse = await call('/recruiter/match', { method: 'POST', token: recruiterToken, body: oversizedBatch })
+  assert.equal(oversizedResponse.status, 400, 'the upload route rejects an eleventh resume before screening')
 
   const proposalResponse = await call('/recruiter/requirements', { method: 'POST', token: recruiterToken, body: JSON.stringify({ jobDescription }), headers: { 'Content-Type': 'application/json' } })
   assert.equal(proposalResponse.status, 200)
@@ -254,7 +261,7 @@ test('recruitment HTTP API enforces auth, ownership, mappings, recovery, idempot
   assert.equal(state.candidates[0].requirementResults.some((item) => item.status === 'not_evidenced'), true)
   assert.equal(geminiCalls, 3, 'one requirements call, one successful parse, and one quota response; quota is not retried')
 
-  for (const route of [`/recruiter/analyses/${createdBody.id}`, `/recruiter/analyses/${createdBody.id}/status`, `/recruiter/analyses/${createdBody.id}/rankings`, `/recruiter/analyses/${createdBody.id}/weights`, `/recruiter/analyses/${createdBody.id}/resume`]) {
+  for (const route of [`/recruiter/analyses/${createdBody.id}`, `/recruiter/analyses/${createdBody.id}/status`, `/recruiter/analyses/${createdBody.id}/rankings`, `/recruiter/analyses/${createdBody.id}/export`, `/recruiter/analyses/${createdBody.id}/weights`, `/recruiter/analyses/${createdBody.id}/resume`]) {
     const method = route.endsWith('/weights') ? 'PATCH' : route.endsWith('/resume') ? 'POST' : 'GET'
     const foreign = await call(route, { method, token: otherRecruiterToken, body: method === 'PATCH' ? JSON.stringify({ weights: { skills: { react: 5, python: 1 } } }) : method === 'POST' ? new FormData() : undefined, headers: method === 'PATCH' ? { 'Content-Type': 'application/json' } : {} })
     assert.equal(foreign.status, 404, `cross-recruiter ${method} ${route} is denied`)
@@ -262,6 +269,10 @@ test('recruitment HTTP API enforces auth, ownership, mappings, recovery, idempot
 
   const rankingResponse = await call(`/recruiter/analyses/${createdBody.id}/rankings`, { token: recruiterToken })
   assert.equal((await rankingResponse.json()).rankedCandidates.length, 1)
+  const csvResponse = await call(`/recruiter/analyses/${createdBody.id}/export`, { token: recruiterToken })
+  assert.equal(csvResponse.status, 200)
+  assert.match(csvResponse.headers.get('content-type'), /text\/csv/)
+  assert.match(await csvResponse.text(), /Matched required skills/)
   const beforeWeightCalls = geminiCalls
   const weightsResponse = await call(`/recruiter/analyses/${createdBody.id}/weights`, { method: 'PATCH', token: recruiterToken, body: JSON.stringify({ weights: { skills: { react: 5, python: 1 } } }), headers: { 'Content-Type': 'application/json' } })
   assert.equal(weightsResponse.status, 200)

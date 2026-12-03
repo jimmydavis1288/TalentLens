@@ -31,32 +31,35 @@ test('missing Gemini key is distinguished and safe for the client', () => {
   }
 })
 
-test('recruiter resumes fail explicitly when Gemini is unavailable', async () => {
+test('recruiter resumes use a clearly labeled deterministic fallback when Gemini is not configured', async () => {
   const previous = process.env.GEMINI_API_KEY
   delete process.env.GEMINI_API_KEY
   const saved = []
   try {
-    await assert.rejects(runCandidateAgent({ candidateId: 'candidate-1', text: 'Ada Lovelace developed applications using React and Python. Built web projects and tested software with a small engineering team.' }, ['react', 'python'], { skills: { react: 1, python: 1 } }, async (progress) => {
+    const result = await runCandidateAgent({ candidateId: 'candidate-1', text: 'Ada Lovelace developed applications using React and Python. Built web projects and tested software with a small engineering team.' }, ['react', 'python'], { skills: { react: 1, python: 1 } }, async (progress) => {
       if (progress.action === 'get-cache') return null
       saved.push(progress)
       return null
     })
-    , { code: 'GEMINI_NOT_CONFIGURED' })
-    assert.equal(saved.some((entry) => entry.action === undefined), false)
+    assert.equal(result.analysisMethod, 'deterministic-fallback')
+    assert.equal(result.score, 100)
+    assert.ok(saved.some((entry) => entry.result?.analysisMethod === 'deterministic-fallback'))
   } finally {
     if (previous === undefined) delete process.env.GEMINI_API_KEY
     else process.env.GEMINI_API_KEY = previous
   }
 })
 
-test('Gemini 503 outage fails after bounded retries when source evidence is sufficient', async () => {
+test('Gemini 503 outage falls back transparently after bounded retries when source evidence is sufficient', async () => {
   const previousKey = process.env.GEMINI_API_KEY
   process.env.GEMINI_API_KEY = 'mock-key'
   let calls = 0
   setGeminiClientFactory(() => ({ models: { generateContent: async () => { calls += 1; throw Object.assign(new Error('temporary upstream failure'), { status: 503 }) } } }))
   try {
-    await assert.rejects(runCandidateAgent({ text: 'A developer who built production interfaces using React and worked on testing and release processes.' }, ['react'], { skills: { react: 1 } }, async ({ action }) => action === 'get-cache' ? null : null), (error) => error.status === 503 && error.failureCategory === 'gemini_unavailable')
+    const result = await runCandidateAgent({ text: 'A developer who built production interfaces using React and worked on testing and release processes.' }, ['react'], { skills: { react: 1 } }, async ({ action }) => action === 'get-cache' ? null : null)
     assert.equal(calls, 3, 'only the bounded transient retries are sent')
+    assert.equal(result.analysisMethod, 'deterministic-fallback')
+    assert.equal(result.score, 100)
   } finally {
     resetGeminiClientFactory()
     if (previousKey === undefined) delete process.env.GEMINI_API_KEY
@@ -79,11 +82,14 @@ test('unsupported Gemini models and malformed responses are classified without e
   assert.doesNotMatch(JSON.stringify(response.body), /secret details/i)
 })
 
-test('no candidate success is reported when Gemini and source-supported fallback are both unavailable', async () => {
+test('deterministic fallback returns an honest zero fit when no requested skills appear in readable text', async () => {
   const previous = process.env.GEMINI_API_KEY
   delete process.env.GEMINI_API_KEY
   try {
-    await assert.rejects(runCandidateAgent({ candidateId: 'candidate-2', text: 'Readable resume text without either requested qualification. A graduate with project coordination and communication experience.' }, ['react'], { skills: { react: 1 } }, async ({ action }) => action === 'get-cache' ? null : null), { code: 'GEMINI_NOT_CONFIGURED' })
+    const result = await runCandidateAgent({ candidateId: 'candidate-2', text: 'Readable resume text without either requested qualification. A graduate with project coordination and communication experience.' }, ['react'], { skills: { react: 1 } }, async ({ action }) => action === 'get-cache' ? null : null)
+    assert.equal(result.analysisMethod, 'deterministic-fallback')
+    assert.equal(result.score, 0)
+    assert.deepEqual(result.missingRequiredSkills, ['react'])
   } finally {
     if (previous === undefined) delete process.env.GEMINI_API_KEY
     else process.env.GEMINI_API_KEY = previous
